@@ -1,381 +1,424 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import re
 import sys
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import wraps
+from multiprocessing.queues import Queue
 from pathlib import Path
-from typing import Callable, ParamSpec, TypeVar, cast
+from queue import Empty
+from typing import Any, Callable, TypeVar, cast
 
 
-DirectoryRow = tuple[str]
-EntryRow = tuple[str, int]
-ParsedRecord = DirectoryRow | EntryRow
-P = ParamSpec("P")
-T = TypeVar("T")
+_PATH_PATTERN = re.compile(r"[A-Za-z0-9]+(?:/[A-Za-z0-9]+)*\Z")
+_SIZE_PATTERN = re.compile(r"[0-9]{1,4}\Z")
+
+F = TypeVar("F", bound=Callable[..., Any])
 
 
-@dataclass(frozen=True, slots=True)
-class DirectoryRecord:
-    path: str
+def count_validation_calls(function: F) -> F: #рахує виклики перевірки та зберігає її результати винятки й метадані
 
-
-@dataclass(frozen=True, slots=True)
-class FileRecord:
-    path: str
-    size: int
-
-
-@dataclass(frozen=True, slots=True)
-class FolderSummary:
-    path: str
-    files: int
-    size: int
-    direct_files: int
-    direct_size: int
-    subfolder_size: int
-
-
-@dataclass(frozen=True, slots=True)
-class ValidationEvent:
-    result: ParsedRecord | None
-    exception: Exception | None
-    metadata: dict[str, str]
-
-
-VALIDATION_CALLS = 0
-VALIDATION_EVENTS: list[ValidationEvent] = []
-
-PATH_PATTERN = re.compile(r"[A-Za-z0-9]+(?:/[A-Za-z0-9]+)*\Z")
-INTEGER_PATTERN = re.compile(r"[0-9]{1,4}\Z")
-MAX_RECORDS_PER_SECTION = 48
-
-
-def track_validation(function: Callable[P, T]) -> Callable[P, T]:
     @wraps(function)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        global VALIDATION_CALLS
-        VALIDATION_CALLS += 1
-
-        section = str(args[0]) if args else str(kwargs.get("section", ""))
-        raw_record = str(args[1]) if len(args) > 1 else str(
-            kwargs.get("raw_record", "")
-        )
-        record_number = args[2] if len(args) > 2 else kwargs.get(
-            "record_number", 1
-        )
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        wrapper.call_count += 1
         metadata = {
-            "module": function.__module__,
-            "name": function.__name__,
-            "qualname": function.__qualname__,
-            "section": section,
-            "record_number": str(record_number),
-            "raw_record": raw_record,
-            "call_number": str(VALIDATION_CALLS),
+            "function": function.__name__,
+            "call_number": wrapper.call_count,
+            "arguments": {
+                "section": args[0] if len(args) > 0 else kwargs.get("section"),
+                "line": args[1] if len(args) > 1 else kwargs.get("line"),
+            },
         }
 
         try:
             result = function(*args, **kwargs)
         except Exception as error:
-            VALIDATION_EVENTS.append(
-                ValidationEvent(
-                    result=None,
-                    exception=error,
-                    metadata=metadata,
-                )
+            wrapper.results.append(None)
+            wrapper.exceptions.append(error)
+            wrapper.metadata.append(metadata)
+            wrapper.history.append(
+                {"metadata": metadata, "result": None, "exception": error}
             )
             raise
-
-        VALIDATION_EVENTS.append(
-            ValidationEvent(
-                result=result,
-                exception=None,
-                metadata=metadata,
+        else:
+            wrapper.results.append(result)
+            wrapper.exceptions.append(None)
+            wrapper.metadata.append(metadata)
+            wrapper.history.append(
+                {"metadata": metadata, "result": result, "exception": None}
             )
-        )
-        return result
+            return result
 
-    return wrapper
+    wrapper.call_count = 0
+    wrapper.results = []
+    wrapper.exceptions = []
+    wrapper.metadata = []
+    wrapper.history = []
+    return cast(F, wrapper)
 
 
-@track_validation
-def _validate_record(
-    section: str,
-    raw_record: str,
-    record_number: int = 1,
-) -> ParsedRecord:
-    if record_number > MAX_RECORDS_PER_SECTION:
-        raise ValueError("Перевищено кількість записів у розділі")
+@count_validation_calls
+def _validate_record(section: str, line: str) -> tuple[Any, ...]: #перевіряє один рядок запису та вертає кортеж його полів 
 
     if section == "directories":
-        if len(raw_record) > 80 or PATH_PATTERN.fullmatch(raw_record) is None:
+        if len(line) < 1 or len(line) > 80 or _PATH_PATTERN.fullmatch(line) is None:
             raise ValueError("Некоректний шлях папки")
-        return (raw_record,)
+        return (line,)
 
     if section == "entries":
-        fields = raw_record.split("|")
-        if len(fields) != 2:
-            raise ValueError("Некоректна кількість полів запису файла")
+        if line.count("|") != 1:
+            raise ValueError("Запис файла повинен містити один роздільник '|'")
 
-        path, size_text = fields
-        if len(path) > 80 or PATH_PATTERN.fullmatch(path) is None:
+        path, raw_size = line.split("|")
+        if len(path) < 1 or len(path) > 80 or _PATH_PATTERN.fullmatch(path) is None:
             raise ValueError("Некоректний шлях файла")
-        if INTEGER_PATTERN.fullmatch(size_text) is None:
+        if _SIZE_PATTERN.fullmatch(raw_size) is None:
             raise ValueError("Некоректний розмір файла")
-        return path, int(size_text)
+
+        size = int(raw_size)
+        if not 0 <= size <= 9999:
+            raise ValueError("Розмір файла поза допустимим діапазоном")
+        return (path, size)
 
     raise ValueError("Невідомий розділ")
 
 
-class ArchiveTree:
+def _reset_validation_statistics() -> None:
+    _validate_record.call_count = 0
+    _validate_record.results.clear()
+    _validate_record.exceptions.clear()
+    _validate_record.metadata.clear()
+    _validate_record.history.clear()
+
+
+def _validation_statistics() -> tuple[int, int, int]:
+    calls = _validate_record.call_count
+    rejected = sum(error is not None for error in _validate_record.exceptions)
+    accepted = calls - rejected
+    return accepted, rejected, calls
+
+
+@dataclass(frozen=True)
+class DirectoryRecord: #запис про явно задану папку архіву
+
+    path: str
+
+
+@dataclass(frozen=True)
+class FileRecord: #запис про файл архіву
+
+    path: str
+    size: int
+
+
+class ArchiveTree: #модель дерева папок і файлів архіву
+
     def __init__(
-        self, directories: list[DirectoryRow], entries: list[EntryRow]
+        self,
+        directories: list[tuple[str, ...]],
+        entries: list[tuple[str, int]],
     ) -> None:
         self.directories: list[DirectoryRecord] = [
-            DirectoryRecord(path) for (path,) in directories
+            DirectoryRecord(path=record[0]) for record in directories
         ]
         self.entries: list[FileRecord] = [
-            FileRecord(path, size) for path, size in entries
+            FileRecord(path=record[0], size=record[1]) for record in entries
         ]
 
-    @staticmethod
-    def _parent_path(path: str) -> str:
-        return path.rpartition("/")[0]
+    def _build_statistics(
+        self,
+    ) -> tuple[
+        list[str],
+        dict[str, int],
+        dict[str, int],
+        dict[str, int],
+        dict[str, int],
+        int,
+    ]:
+        #повторний повний шлях файла враховується лише один раз
+        # значенням лишається розмір першого запису з цим шляхом
+        unique_files: dict[str, FileRecord] = {}
+        for record in self.entries:
+            if record.path not in unique_files:
+                unique_files[record.path] = record
 
-    @staticmethod
-    def _add_folder_and_ancestors(path: str, folders: set[str]) -> None:
-        current_path = ""
-        for part in path.split("/"):
-            current_path = part if not current_path else f"{current_path}/{part}"
-            folders.add(current_path)
-
-    def _build_summaries(self) -> tuple[list[FolderSummary], int]:
         folders: set[str] = set()
 
-        for directory in self.directories:
-            self._add_folder_and_ancestors(directory.path, folders)
+        def add_folder_and_ancestors(path: str) -> None:
+            current = path
+            while current:
+                folders.add(current)
+                if "/" not in current:
+                    break
+                current = current.rsplit("/", 1)[0]
 
-        for file_record in self.entries:
-            parent = self._parent_path(file_record.path)
+        for record in self.directories:
+            add_folder_and_ancestors(record.path)
+
+        for record in unique_files.values():
+            parent = record.path.rpartition("/")[0]
             if parent:
-                self._add_folder_and_ancestors(parent, folders)
+                add_folder_and_ancestors(parent)
 
-        unique_files: dict[str, int] = {}
-        for file_record in self.entries:
-            if file_record.path not in unique_files:
-                unique_files[file_record.path] = file_record.size
+        folder_paths = sorted(folders)
+        direct_counts = {path: 0 for path in folder_paths}
+        direct_sizes = {path: 0 for path in folder_paths}
 
-        archive_size = sum(unique_files.values())
-        direct_counts = {path: 0 for path in folders}
-        direct_sizes = {path: 0 for path in folders}
-
-        for file_path, size in unique_files.items():
-            parent = self._parent_path(file_path)
-            if parent in direct_counts:
+        #файли без / належать кореню архіву а не окремій папці
+        for record in unique_files.values():
+            parent = record.path.rpartition("/")[0]
+            if parent:
                 direct_counts[parent] += 1
-                direct_sizes[parent] += size
+                direct_sizes[parent] += record.size
 
-        children = {path: [] for path in folders}
-        for path in folders:
-            parent = self._parent_path(path)
-            if parent in children:
-                children[parent].append(path)
+        subtree_counts = direct_counts.copy()
+        subtree_sizes = direct_sizes.copy()
 
-        total_files: dict[str, int] = {}
-        total_sizes: dict[str, int] = {}
-        summaries_by_path: dict[str, FolderSummary] = {}
-
+        #накопичує статистику знизу вгору по дереву папок шоб врахувати всі підпапки
         deepest_first = sorted(
-            folders,
-            key=lambda path: (path.count("/"), path),
+            folder_paths,
+            key=lambda path: path.count("/"),
             reverse=True,
         )
-
         for path in deepest_first:
-            subfolder_files = sum(total_files[child] for child in children[path])
-            subfolder_size = sum(total_sizes[child] for child in children[path])
-            direct_file_count = direct_counts[path]
-            direct_file_size = direct_sizes[path]
+            parent = path.rpartition("/")[0]
+            if parent:
+                subtree_counts[parent] += subtree_counts[path]
+                subtree_sizes[parent] += subtree_sizes[path]
 
-            total_files[path] = direct_file_count + subfolder_files
-            total_sizes[path] = direct_file_size + subfolder_size
-            summaries_by_path[path] = FolderSummary(
-                path=path,
-                files=total_files[path],
-                size=total_sizes[path],
-                direct_files=direct_file_count,
-                direct_size=direct_file_size,
-                subfolder_size=subfolder_size,
+        total_archive_size = sum(record.size for record in unique_files.values())
+
+        return (
+            folder_paths,
+            direct_counts,
+            direct_sizes,
+            subtree_counts,
+            subtree_sizes,
+            total_archive_size,
+        )
+
+    def aggregate_folders(self) -> list[str]: #повертає підсумки за папками та перелік порожніх папок
+
+        (
+            folder_paths,
+            _,
+            _,
+            subtree_counts,
+            subtree_sizes,
+            _,
+        ) = self._build_statistics()
+
+        result = [
+            f"Папка: {path} {subtree_counts[path]} {subtree_sizes[path]}"
+            for path in folder_paths
+        ]
+
+        empty_paths = [path for path in folder_paths if subtree_counts[path] == 0]
+        result.append("Порожні: " + (" ".join(empty_paths) if empty_paths else "-"))
+        return result
+
+    def plan_archive_cleanup(self) -> list[str]:#аовертає підсумки за папками та визначає найменший достатній кандидат 
+
+        (
+            folder_paths,
+            direct_counts,
+            direct_sizes,
+            _,
+            subtree_sizes,
+            total_archive_size,
+        ) = self._build_statistics()
+
+        result = [
+            (
+                f"Саме в папці: {path} {direct_counts[path]} "
+                f"{direct_sizes[path]} {subtree_sizes[path] - direct_sizes[path]}"
             )
-
-        summaries = [summaries_by_path[path] for path in sorted(folders)]
-        return summaries, archive_size
-
-    def aggregate_folders(self) -> list[str]:
-        summaries, _ = self._build_summaries()
-        lines = [
-            f"Папка: {item.path} {item.files} {item.size}"
-            for item in summaries
+            for path in folder_paths
         ]
 
-        empty_folders = [item.path for item in summaries if item.files == 0]
-        lines.append(f"Порожні: {' '.join(empty_folders) if empty_folders else '-'}")
-        return lines
+        candidate: tuple[int, str] | None = None
+        if total_archive_size > 0:
+            candidates = [
+                (subtree_sizes[path], path)
+                for path in folder_paths
+                if subtree_sizes[path] * 2 >= total_archive_size
+            ]
+            if candidates:
+                candidate = min(candidates)
 
-    def plan_archive_cleanup(self) -> list[str]:
-        summaries, archive_size = self._build_summaries()
-        lines = [
-            f"Саме в папці: {item.path} {item.direct_files} "
-            f"{item.direct_size} {item.subfolder_size}"
-            for item in summaries
-        ]
-
-        candidates = [
-            item
-            for item in summaries
-            if archive_size > 0 and item.size * 2 >= archive_size
-        ]
-
-        if candidates:
-            best = min(candidates, key=lambda item: (item.size, item.path))
-            lines.append(f"Кандидат очищення: {best.path} {best.size}")
+        if candidate is None:
+            result.append("Кандидат очищення: -")
         else:
-            lines.append("Кандидат очищення: -")
+            size, path = candidate
+            result.append(f"Кандидат очищення: {path} {size}")
 
-        return lines
+        return result
 
 
-def read_archive_tree(source: str) -> ArchiveTree:
-    global VALIDATION_CALLS
-    VALIDATION_CALLS = 0
-    VALIDATION_EVENTS.clear()
+def read_archive_tree(source: str) -> ArchiveTree: #повторює повний текст введення на модель архіву 
 
-    directories: list[DirectoryRow] = []
-    entries: list[EntryRow] = []
-    section_counts = {"directories": 0, "entries": 0}
+    _reset_validation_statistics()
+
+    directories: list[tuple[str, ...]] = []
+    entries: list[tuple[str, int]] = []
     current_section: str | None = None
 
     for line in source.splitlines():
+        if line == "":
+            continue
+
         if line == "[directories]":
             current_section = "directories"
             continue
         if line == "[entries]":
             current_section = "entries"
             continue
-        if line.startswith("[") and line.endswith("]"):
-            current_section = None
-            continue
-        if not line or current_section is None:
+
+        if current_section is None:
             continue
 
-        section_counts[current_section] += 1
         try:
-            record = _validate_record(
-                current_section,
-                line,
-                section_counts[current_section],
-            )
+            record = _validate_record(current_section, line)
         except ValueError:
+            #неправильний запис пропускається обробка продовжується
             continue
 
         if current_section == "directories":
-            directories.append(cast(DirectoryRow, record))
+            directories.append((record[0],))
         else:
-            entries.append(cast(EntryRow, record))
+            entries.append((record[0], record[1]))
 
     return ArchiveTree(directories, entries)
 
 
-def _save_and_reload(tree: ArchiveTree) -> ArchiveTree:
-    snapshot = {
-        "directories": [
-            {"path": record.path} for record in tree.directories
-        ],
-        "entries": [
-            {"path": record.path, "bytes": record.size}
-            for record in tree.entries
-        ],
-    }
+def _save_snapshot(tree: ArchiveTree, filename: str = "records.json") -> None: #записує прийняті записи у json зберігаючи їхній початковий порядок
 
-    snapshot_path = Path("records.json")
-    snapshot_path.write_text(
+    snapshot = {
+        "directories": [[record.path] for record in tree.directories],
+        "entries": [[record.path, record.size] for record in tree.entries],
+    }
+    Path(filename).write_text(
         json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    loaded = json.loads(snapshot_path.read_text(encoding="utf-8"))
 
-    loaded_directories: list[DirectoryRow] = [
-        (item["path"],) for item in loaded["directories"]
+
+def _load_snapshot(filename: str = "records.json") -> ArchiveTree: #зчитує json знімок і відновлює модель архіву
+
+    snapshot = json.loads(Path(filename).read_text(encoding="utf-8"))
+    directories = [(record[0],) for record in snapshot["directories"]]
+    entries = [(record[0], record[1]) for record in snapshot["entries"]]
+    return ArchiveTree(directories, entries)
+
+
+def _archive_worker(
+    task: str,
+    directories: list[tuple[str, ...]],
+    entries: list[tuple[str, int]],
+    result_queue: Queue,
+) -> None:
+
+    try:
+        tree = ArchiveTree(directories, entries)
+        if task == "aggregate":
+            result = tree.aggregate_folders()
+        elif task == "cleanup":
+            result = tree.plan_archive_cleanup()
+        else:
+            raise ValueError("Невідоме завдання робочого процесу")
+        result_queue.put((task, True, result))
+    except Exception as error:
+        result_queue.put((task, False, f"{type(error).__name__}: {error}"))
+
+
+def _run_in_two_processes(tree: ArchiveTree) -> tuple[list[str], list[str]]: #запускає два незалежні обчислення у двох окремих процесаз 
+
+    directories = [(record.path,) for record in tree.directories]
+    entries = [(record.path, record.size) for record in tree.entries]
+
+    context = multiprocessing.get_context("spawn")
+    result_queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_archive_worker,
+            args=("aggregate", directories, entries, result_queue),
+        ),
+        context.Process(
+            target=_archive_worker,
+            args=("cleanup", directories, entries, result_queue),
+        ),
     ]
-    loaded_entries: list[EntryRow] = [
-        (item["path"], item["bytes"]) for item in loaded["entries"]
-    ]
-    return ArchiveTree(loaded_directories, loaded_entries)
 
+    results: dict[str, list[str]] = {}
+    try:
+        for process in processes:
+            process.start()
 
-def _worker_aggregate(
-    directories: list[DirectoryRow], entries: list[EntryRow]
-) -> list[str]:
-    return ArchiveTree(directories, entries).aggregate_folders()
+        for _ in processes:
+            try:
+                task, successful, payload = result_queue.get(timeout=30)
+            except Empty as error:
+                raise RuntimeError("Робочий процес не повернув результат") from error
 
+            if not successful:
+                raise RuntimeError(f"Помилка робочого процесу: {payload}")
+            results[task] = payload
 
-def _worker_cleanup(
-    directories: list[DirectoryRow], entries: list[EntryRow]
-) -> list[str]:
-    return ArchiveTree(directories, entries).plan_archive_cleanup()
+        for process in processes:
+            process.join(timeout=30)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+                raise RuntimeError("Робочий процес не завершився")
+            if process.exitcode != 0:
+                raise RuntimeError("Робочий процес завершився з помилкою")
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        result_queue.close()
+        result_queue.join_thread()
+
+    return results["aggregate"], results["cleanup"]
 
 
 def main() -> None:
     source = sys.stdin.read()
     parsed_tree = read_archive_tree(source)
 
-    checks = VALIDATION_CALLS
-    accepted = len(parsed_tree.directories) + len(parsed_tree.entries)
-    rejected = checks - accepted
+    accepted, rejected, checks = _validation_statistics()
 
-    tree = _save_and_reload(parsed_tree)
+    # зберігаємо прийняті записи, а обчислення виконуємо вже зі знімка
+    _save_snapshot(parsed_tree)
+    archive = _load_snapshot()
 
-    sequential_primary = tree.aggregate_folders()
-    sequential_extra = tree.plan_archive_cleanup()
+    # Спочатку запускаємо обидві частини послідовно
+    sequential_aggregate = archive.aggregate_folders()
+    sequential_cleanup = archive.plan_archive_cleanup()
 
-    directories_snapshot = [
-        (record.path,) for record in tree.directories
-    ]
-    entries_snapshot = [
-        (record.path, record.size) for record in tree.entries
-    ]
+    #потім ті самі незалежні частини запускаємо у двох процесах
+    parallel_aggregate, parallel_cleanup = _run_in_two_processes(archive)
 
-    with ProcessPoolExecutor(max_workers=2) as executor:
-        primary_future = executor.submit(
-            _worker_aggregate,
-            directories_snapshot,
-            entries_snapshot,
-        )
-        extra_future = executor.submit(
-            _worker_cleanup,
-            directories_snapshot,
-            entries_snapshot,
-        )
-        parallel_primary = primary_future.result()
-        parallel_extra = extra_future.result()
-
+    #перевірка збігу
     if (
-        sequential_primary != parallel_primary
-        or sequential_extra != parallel_extra
+        sequential_aggregate != parallel_aggregate
+        or sequential_cleanup != parallel_cleanup
     ):
         raise RuntimeError("Послідовні та паралельні результати не збігаються")
 
-    output_lines = [
-        f"Прийнято: {accepted}",
-        f"Відхилено: {rejected}",
-        f"Перевірок: {checks}",
-        *sequential_primary,
-        *sequential_extra,
-    ]
-    sys.stdout.write("\n".join(output_lines) + "\n")
+    print(f"Прийнято: {accepted}")
+    print(f"Відхилено: {rejected}")
+    print(f"Перевірок: {checks}")
+
+    for line in sequential_aggregate:
+        print(line)
+    for line in sequential_cleanup:
+        print(line)
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()
